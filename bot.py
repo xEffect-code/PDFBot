@@ -12,7 +12,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 
 from config import load_config
 from states import RequestForm
-from keyboards import ускорить_счет_kb
+from keyboards import ускорить_счет_kb, admin_request_kb
 
 WARNING_TEXT = (
     "Уважаемые партнеры! С 1 Декабря компания ДКЛ начинает выборочно  "
@@ -24,6 +24,7 @@ WARNING_TEXT = (
 )
 
 ALLOWED_STATUSES = {"member", "administrator", "creator"}
+ADMIN_STATUSES = {"administrator", "creator"}
 
 USERS_FILE = Path("users.json")
 _users_lock = asyncio.Lock()
@@ -43,6 +44,15 @@ async def user_has_access(bot: Bot, channel_id: int, user_id: int) -> bool:
     try:
         member = await bot.get_chat_member(chat_id=channel_id, user_id=user_id)
         return member.status in ALLOWED_STATUSES
+    except Exception:
+        return False
+
+
+async def is_forum_admin(bot: Bot, forum_chat_id: int, user_id: int) -> bool:
+    """Чтобы кнопки в админском чате не мог жать кто угодно (на всякий случай)."""
+    try:
+        member = await bot.get_chat_member(chat_id=forum_chat_id, user_id=user_id)
+        return member.status in ADMIN_STATUSES
     except Exception:
         return False
 
@@ -94,20 +104,18 @@ async def main():
 
         await state.clear()
 
-        # ✅ Если компания уже сохранена — пропускаем шаг 1
         saved_company = await get_company_name(message.from_user.id)
         if saved_company:
             await state.update_data(company_name=saved_company)
             await state.set_state(RequestForm.site)
             await message.answer(
                 f"✅ Компания сохранена: {saved_company}\n\n"
-                "Подпишите площадку (Томилино, Горки, Подольск или другая):"
+                "2) Подпишите площадку (Томилино, Горки, Подольск или другая):"
             )
             return
 
-        # Новый пользователь — спрашиваем компанию
         await state.set_state(RequestForm.company_name)
-        await message.answer("Напишите название вашей компании:")
+        await message.answer("1) Напишите название вашей компании:")
 
     @dp.message(RequestForm.company_name)
     async def step_company(message: Message, state: FSMContext):
@@ -121,12 +129,11 @@ async def main():
             await message.answer("Введите корректное название компании.")
             return
 
-        # ✅ Сохраняем компанию навсегда для этого user_id
         await set_company_name(message.from_user.id, text)
 
         await state.update_data(company_name=text)
         await state.set_state(RequestForm.site)
-        await message.answer("Подпишите площадку (Томилино, Горки, Подольск или другая):")
+        await message.answer("2) Подпишите площадку (Томилино, Горки, Подольск или другая):")
 
     @dp.message(RequestForm.site)
     async def step_site(message: Message, state: FSMContext):
@@ -143,7 +150,7 @@ async def main():
         await state.update_data(site=text)
         await state.set_state(RequestForm.material)
         await message.answer(
-            "За что ваш счёт?\n"
+            "3) За что ваш счёт?\n"
             "(щебень 5-20 / 40-70, отсев, грунт, песок, кирпич или другое)\n\n"
             "Напишите материал:"
         )
@@ -162,7 +169,7 @@ async def main():
 
         await state.update_data(material=text)
         await state.set_state(RequestForm.pdf)
-        await message.answer("Пришлите счёт на оплату в PDF:")
+        await message.answer("4) Пришлите счёт на оплату в PDF:")
 
     @dp.message(RequestForm.pdf)
     async def step_pdf(message: Message, state: FSMContext):
@@ -176,8 +183,6 @@ async def main():
             return
 
         data = await state.get_data()
-
-        # ✅ На всякий случай: если state пустой, подтянем из users.json
         company = data.get("company_name") or await get_company_name(message.from_user.id) or "—"
 
         dt = datetime.now().strftime("%d.%m.%Y %H:%M")
@@ -189,13 +194,16 @@ async def main():
             f"🕒 Время: {dt}"
         )
 
+        # ✅ Заявка в форум-ветку + кнопки админа
         await bot.send_document(
             chat_id=cfg.forum_chat_id,
             message_thread_id=cfg.forum_thread_id,
             document=message.document.file_id,
             caption=request_text,
+            reply_markup=admin_request_kb(user_id=message.from_user.id, sent=False),
         )
 
+        # Пользователю — текст + кнопка "Ускорить"
         await message.answer(WARNING_TEXT, reply_markup=ускорить_счет_kb(False))
         await state.clear()
 
@@ -206,6 +214,64 @@ async def main():
         except Exception:
             pass
         await call.answer("Ускоренно")
+
+    # ✅ Админ-кнопка: Отправить -> меняем кнопку на "✅ Ушло в ДКЛ"
+    @dp.callback_query(F.data.startswith("adm:sent:"))
+    async def admin_sent(call: CallbackQuery):
+        if not await is_forum_admin(bot, cfg.forum_chat_id, call.from_user.id):
+            await call.answer("Нет прав", show_alert=True)
+            return
+
+        parts = call.data.split(":")
+        if len(parts) != 3:
+            await call.answer("Ошибка данных", show_alert=True)
+            return
+
+        try:
+            uid = int(parts[2])
+        except ValueError:
+            await call.answer("Ошибка uid", show_alert=True)
+            return
+
+        try:
+            await call.message.edit_reply_markup(reply_markup=admin_request_kb(user_id=uid, sent=True))
+        except Exception:
+            pass
+
+        await call.answer("✅ Отмечено: ушло в ДКЛ")
+
+    # ✅ Админ-кнопка: Удалить -> удаляем сообщение заявки + пишем пользователю
+    @dp.callback_query(F.data.startswith("adm:del:"))
+    async def admin_delete(call: CallbackQuery):
+        if not await is_forum_admin(bot, cfg.forum_chat_id, call.from_user.id):
+            await call.answer("Нет прав", show_alert=True)
+            return
+
+        parts = call.data.split(":")
+        if len(parts) != 3:
+            await call.answer("Ошибка данных", show_alert=True)
+            return
+
+        try:
+            uid = int(parts[2])
+        except ValueError:
+            await call.answer("Ошибка uid", show_alert=True)
+            return
+
+        # Сначала пытаемся уведомить пользователя
+        try:
+            await bot.send_message(uid, "Данный счёт отклонен и удален!")
+        except Exception:
+            # если юзер заблокировал бота/нет диалога — просто игнор
+            pass
+
+        # Затем удаляем сообщение заявки из админского чата
+        try:
+            await bot.delete_message(chat_id=call.message.chat.id, message_id=call.message.message_id)
+        except Exception:
+            pass
+
+        await call.answer("🗑️ Удалено")
 
     print("Bot started")
     await dp.start_polling(bot)
