@@ -12,7 +12,11 @@ from aiogram.fsm.storage.memory import MemoryStorage
 
 from config import load_config
 from states import RequestForm
-from keyboards import ускорить_счет_kb, admin_request_kb
+from keyboards import (
+    ускорить_счет_kb,
+    admin_request_kb,
+    admin_delete_confirm_kb,
+)
 
 WARNING_TEXT = (
     "Уважаемые партнеры! С 1 Декабря компания ДКЛ начинает выборочно  "
@@ -49,7 +53,6 @@ async def user_has_access(bot: Bot, channel_id: int, user_id: int) -> bool:
 
 
 async def is_forum_admin(bot: Bot, forum_chat_id: int, user_id: int) -> bool:
-    """Чтобы кнопки в админском чате не мог жать кто угодно (на всякий случай)."""
     try:
         member = await bot.get_chat_member(chat_id=forum_chat_id, user_id=user_id)
         return member.status in ADMIN_STATUSES
@@ -194,7 +197,6 @@ async def main():
             f"🕒 Время: {dt}"
         )
 
-        # ✅ Заявка в форум-ветку + кнопки админа
         await bot.send_document(
             chat_id=cfg.forum_chat_id,
             message_thread_id=cfg.forum_thread_id,
@@ -203,7 +205,6 @@ async def main():
             reply_markup=admin_request_kb(user_id=message.from_user.id, sent=False),
         )
 
-        # Пользователю — текст + кнопка "Ускорить"
         await message.answer(WARNING_TEXT, reply_markup=ускорить_счет_kb(False))
         await state.clear()
 
@@ -215,7 +216,7 @@ async def main():
             pass
         await call.answer("Ускоренно")
 
-    # ✅ Админ-кнопка: Отправить -> меняем кнопку на "✅ Ушло в ДКЛ"
+    # ----- ADMIN: SENT -----
     @dp.callback_query(F.data.startswith("adm:sent:"))
     async def admin_sent(call: CallbackQuery):
         if not await is_forum_admin(bot, cfg.forum_chat_id, call.from_user.id):
@@ -240,9 +241,9 @@ async def main():
 
         await call.answer("✅ Отмечено: ушло в ДКЛ")
 
-    # ✅ Админ-кнопка: Удалить -> удаляем сообщение заявки + пишем пользователю
-    @dp.callback_query(F.data.startswith("adm:del:"))
-    async def admin_delete(call: CallbackQuery):
+    # ----- ADMIN: DELETE ASK (confirm) -----
+    @dp.callback_query(F.data.startswith("adm:delask:"))
+    async def admin_delete_ask(call: CallbackQuery):
         if not await is_forum_admin(bot, cfg.forum_chat_id, call.from_user.id):
             await call.answer("Нет прав", show_alert=True)
             return
@@ -258,14 +259,77 @@ async def main():
             await call.answer("Ошибка uid", show_alert=True)
             return
 
-        # Сначала пытаемся уведомить пользователя
+        # Определим, была ли уже пометка "ушло" (по текущей кнопке)
+        sent_now = False
+        try:
+            kb = call.message.reply_markup.inline_keyboard if call.message.reply_markup else []
+            if kb and kb[0] and "Ушло" in (kb[0][0].text or ""):
+                sent_now = True
+        except Exception:
+            sent_now = False
+
+        # Покажем подтверждение (и обновим разметку)
+        try:
+            await call.message.edit_reply_markup(
+                reply_markup=admin_delete_confirm_kb(user_id=uid, sent=sent_now)
+            )
+        except Exception:
+            pass
+
+        await call.answer("Подтверди удаление")
+
+    # ----- ADMIN: DELETE NO -----
+    @dp.callback_query(F.data.startswith("adm:delno:"))
+    async def admin_delete_no(call: CallbackQuery):
+        if not await is_forum_admin(bot, cfg.forum_chat_id, call.from_user.id):
+            await call.answer("Нет прав", show_alert=True)
+            return
+
+        parts = call.data.split(":")
+        if len(parts) != 4:
+            await call.answer("Ошибка данных", show_alert=True)
+            return
+
+        try:
+            uid = int(parts[2])
+            sent_flag = bool(int(parts[3]))
+        except Exception:
+            await call.answer("Ошибка", show_alert=True)
+            return
+
+        # Возвращаем обычные кнопки
+        try:
+            await call.message.edit_reply_markup(reply_markup=admin_request_kb(user_id=uid, sent=sent_flag))
+        except Exception:
+            pass
+
+        await call.answer("Ок, не удаляем")
+
+    # ----- ADMIN: DELETE YES -----
+    @dp.callback_query(F.data.startswith("adm:delyes:"))
+    async def admin_delete_yes(call: CallbackQuery):
+        if not await is_forum_admin(bot, cfg.forum_chat_id, call.from_user.id):
+            await call.answer("Нет прав", show_alert=True)
+            return
+
+        parts = call.data.split(":")
+        if len(parts) != 4:
+            await call.answer("Ошибка данных", show_alert=True)
+            return
+
+        try:
+            uid = int(parts[2])
+        except ValueError:
+            await call.answer("Ошибка uid", show_alert=True)
+            return
+
+        # Пользователю сообщение
         try:
             await bot.send_message(uid, "Данный счёт отклонен и удален!")
         except Exception:
-            # если юзер заблокировал бота/нет диалога — просто игнор
             pass
 
-        # Затем удаляем сообщение заявки из админского чата
+        # Удаляем заявку (сообщение с PDF)
         try:
             await bot.delete_message(chat_id=call.message.chat.id, message_id=call.message.message_id)
         except Exception:
